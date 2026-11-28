@@ -39,10 +39,15 @@ title: "架构说明"
 1. 解析 Host/SNI → 域名注册表（多域名，未接入域名返回提示页）；域名开启 HTTPS 时，
    HTTP 请求在 WAF/缓存之前返回 301/308 跳转
 2. 每域名限流（令牌桶）；源站健康只影响回源，不影响缓存命中
-3. WAF 评估（按域名）：IP 白名单放行 → IP 黑名单拦截 → Geo/ASN 黑名单拦截（国家/地区或 ASN，
+3. WAF 评估（按域名；请求体在跳转/Bot/CC/限流通过后才读取）：IP 白名单放行 → IP 黑名单拦截 → Geo/ASN 黑名单拦截（国家/地区或 ASN，
    优先于白名单）→ Geo/ASN 白名单门槛（配置了才生效，命中任一才继续，**不跳过**后续检查）→
    托管规则（SQLi/XSS/路径穿越/扫描器/RCE/SSRF/XXE/Log4Shell/CRLF）→ 自定义规则（按优先级，
-   支持请求头）→ 安全级别（低/中/高/攻击中）；动作为拦截时返回 403 页，动作为质询时返回 JS PoW
+   支持请求头/请求体）→ 安全级别（低/中/高/攻击中）；开启请求体检查时先在 64 KiB 上限内
+   读取并解码 JSON/form/text/multipart 文本 body（可选读取 chunked/无长度、解压
+   gzip/br/zstd/deflate、
+   支持 Expect: 100-continue；超限/无法检查按策略
+   处理），再按原有顺序评估；
+   动作为拦截时返回 403 页，动作为质询时返回 JS PoW
    页面，通过后签发 HMAC 免质询 Cookie；观察模式只记录事件。
    Geo/ASN 判定使用 Edge 本地 MaxMind GeoLite2-Country / GeoLite2-ASN 查询可信客户端 IP；
    数据库缺失时黑名单不生效、白名单 fail-closed，其余 WAF 功能不受影响
@@ -64,7 +69,7 @@ title: "架构说明"
 11. 缓存标签：源站 `Surrogate-Key` / `Cache-Tag` 随缓存对象保存，按标签刷新时只清理匹配对象；
     标签仅匹配这些响应头，不会退化为域名全量清理
 12. Range：小段 Range 命中完整对象时切片；开放/大范围 Range 由 Pingora 流式透传，避免视频整包下载；
-    多段 Range 透传源站
+    多段 Range 在 large cache 支持 multipart，其他情况透传源站
 
 响应统一带 `X-Cache` / `X-Cache-Status` / `X-Lagran-Cache-Reason`（仅未命中缓存时）/ `Age` /
 `X-Lagran-Cache-TTL`（剩余新鲜寿命，区别于已存活时间 `Age`）/ `ETag`
@@ -164,7 +169,9 @@ Internet
 
 - 控制面 `GET /metrics` 输出 Prometheus 文本：进程/数据库状态、域名与节点分组、逐源站健康与连续失败、
   证书到期时间戳、24h 请求/命中率/WAF 事件、当前 firing 告警和启用通知渠道。
-- 边缘 `GET /__lagran/metrics`（管理端口或数据面管理路径）输出逐域名请求、命中、未命中、字节数。
+- 边缘 `GET /__lagran/metrics`（管理端口或数据面管理路径）输出逐域名请求、命中、未命中、字节数；
+  `lagran_edge_rulepack_missing_rulesets`（gauge）统计当前配置中启用了但规则包缺失的 managed ruleset 数；
+  该端点要求 `METRICS_TOKEN` 或节点 `AGENT_TOKEN`（两者都未配置时返回 401），避免匿名枚举租户域名。
 - `OTEL_EXPORTER_OTLP_ENDPOINT` 开启 OTLP/HTTP JSON Trace 导出；HTTP 中间件为每个请求创建
   `http.request` span，字段含 `http.method`、`url.path`、`http.status_code`，采样率由
   `OTEL_TRACES_SAMPLER_ARG` 控制。未配置时完全关闭，不增加导出开销。

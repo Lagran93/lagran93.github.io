@@ -422,7 +422,10 @@ no_store  当前实现按请求阶段非 cache 处理：回源且不写入缓存
 域名高级设置包括：
 
 - 回源超时
-- 全局限流 RPS / 突发（配置 Edge `REDIS_URL` 后跨节点共享 token bucket）
+- 每客户端限流 RPS / 突发（IPv4 按 /24、IPv6 按 /64 聚合并各自持有 token bucket；
+  配置 Edge `REDIS_URL` 后跨节点共享）。另有 20x 的域名级总闸
+  （`RATE_LIMIT_DOMAIN_GATE_FACTOR`），只用于兜底轮换地址洪泛，避免单个客户端
+  耗尽整域配额；缓存命中同样消耗该客户端的桶。
 - 忽略 Query
 - CORS 允许来源
 - 防盗链 Referer
@@ -526,7 +529,8 @@ lagran_edge_chunk_fill_drop_budget_total
 
 开启 CC 后：
 
-- 域名全局限流 RPS/突发同时作为 CC 全局攻击阈值。
+- CC 的全局阈值来自域名的 CC 配置（`global_rps`/`global_burst`）；普通限流已改为
+  每客户端桶 + 域名总闸，不再用单一域名桶限制所有访客。
 - 超过阈值自动进入 60 秒攻击模式，客户端限额减半。
 - HTML 首次超限进入 PoW 挑战，通过 clearance 后获得临时 2x 预算。
 - 持续超限才封禁。
@@ -538,7 +542,8 @@ lagran_edge_chunk_fill_drop_budget_total
 - 总开关、拦截/观察模式
 - 托管规则：SQLi、XSS、路径穿越、扫描器、RCE、SSRF、XXE、Log4Shell、CRLF、SSTI、NoSQL、LDAP 等
 - 托管规则集：OWASP 核心防护、注入扩展防护、SSRF/XXE 防护、扫描器与协议基线
-- 自定义规则：路径、Query、UA、Referer、Method、请求头、IP
+- 自定义规则：路径、Query、UA、Referer、Method、请求头、IP；DSL 另支持 `body`
+- 请求体检查：按域名开启后检查 JSON/form/text 请求体，见下文
 - IP 黑白名单：支持单 IP 与 CIDR
 - Geo/ASN 黑白名单：按国家/地区（ISO 3166-1 两位代码）与 ASN 控制访问，见下方「Geo/ASN 黑白名单」
 - 安全级别：低/中/高/攻击中
@@ -560,7 +565,73 @@ WAF 检查会先做最多两次百分号解码，`%2527`、`%253Cscript%253E` �
 - 空字节、超长 path/query
 - 扫描器 UA、敏感路径、SQLi/XSS/路径穿越/RCE/SSRF/XXE/Log4Shell/SSTI/NoSQL/LDAP/Java 反序列化/WebShell 等托管规则
 
-WAF 目前不读取请求体（在代理读取 body 前执行），GET/HEAD 的 path/query/header 是主要检查面。
+#### 请求体检查
+
+默认关闭，按域名配置。控制台 UI 将在下一阶段接入，当前通过 WAF 设置 API 开启：
+
+```json
+PUT /api/v1/domains/{id}/waf
+{
+  "body": {
+    "enabled": true,
+    "max_bytes": 32768,
+    "methods": ["POST", "PUT", "PATCH"],
+    "content_types": ["application/json", "application/x-www-form-urlencoded", "text/*"],
+    "oversize_policy": "log",
+    "uninspectable_policy": "log",
+    "timeout_ms": 1000,
+    "inspect_unknown_length": false,
+    "decompress_gzip": false,
+    "decompress_brotli": false,
+    "decompress_zstd": false,
+    "decompress_deflate": false
+  }
+}
+```
+
+字段可部分更新；`GET /api/v1/domains/{id}/waf` 的 `body` 返回当前值。策略值：
+`log`（放行并记录）/ `block`（拒绝）/ `allow`（静默放行）。`max_bytes` 限制在
+1024–65536，`timeout_ms` 限制在 100–5000。
+
+Edge 环境变量是运维覆盖（仍可用于灰度/应急），优先于控制面配置：
+
+```text
+WAF_BODY_INSPECTION=true        为所有已启用 WAF 的域名强制开启
+WAF_BODY_MAX_BYTES=32768        覆盖检查上限，默认 32 KiB，硬上限 64 KiB
+WAF_BODY_OVERSIZE_POLICY=log    覆盖超限策略
+WAF_BODY_UNINSPECTABLE_POLICY=log  覆盖无法检查时策略
+WAF_BODY_TIMEOUT_MS=1000        覆盖读取总超时
+WAF_BODY_MAX_CONCURRENT=256     同时读取 body 的请求上限（1–4096）
+```
+
+检查范围与限制：
+
+- 只检查 `POST/PUT/PATCH`，`Content-Type` 为 `application/json`、
+  `application/x-www-form-urlencoded` 或 `text/*`；
+- 默认只检查带 `Content-Length` 且不超过上限的请求；开启
+  `inspect_unknown_length` 后才会读取 chunked/HTTP/2 无长度 body，读到上限为止，
+  超过上限的请求返回 413（已消费的 body 无法再回放）；
+- 开启 `decompress_gzip` / `decompress_brotli` / `decompress_zstd` /
+  `decompress_deflate` 后会解压对应 `Content-Encoding`（gzip、br、zstd、zlib 包装的
+  deflate）再扫描，解压后最多 256 KiB，解压失败返回 413/415；
+- 可在 Content-Type 中加入 `multipart/form-data` 检查 multipart：只扫描文本 part，
+  跳过二进制文件 part；
+- 支持 `Expect: 100-continue`：命中检查条件时先返回 100 Continue，再读取并检查 body；
+  请求体压缩编码支持 gzip、br、zstd、deflate；**不支持**其他压缩编码与 WebSocket 升级；
+  无法检查的请求按 `uninspectable_policy` 处理（默认 `log` 放行）；
+- 超过 `WAF_BODY_MAX_BYTES` 的请求按 `WAF_BODY_OVERSIZE_POLICY` 处理；
+  `block` 时返回 413；
+- 64 KiB 是 Pingora 请求体回放缓冲区的硬上限：允许通过的 body 会先完整读入内存
+  （最多 64 KiB），再原样回源；读取超时返回 408，长度不一致返回 400；
+- JSON 字符串值会做 `\uXXXX` 等转义解码，form body 会做 `+`/百分号解码（最多两层），
+  然后转小写扫描；命中后沿用现有 block/monitor/challenge 流程；
+- 事件与访问日志**不记录完整 body**；跳过写 debug 日志，并输出
+  `lagran_edge_waf_body_{inspected,bytes,skipped,blocked,errors}_total` 指标；
+- 自定义 DSL 规则可写 `body contains "..."`、`body equals "..."` 等（`in` 仍只允许 `ip`）。
+
+> 说明：请求体在 HTTPS 跳转、Bot/CC 与限流都通过之后才读取；因为要“先看完整 body
+> 再决定是否回源”，开启后带 body 的请求会多一次完整读取的延迟；不要对上传接口开启；
+> 超过并发上限的请求按跳过策略处理。
 
 托管规则集是**增量启用**：
 
@@ -585,7 +656,21 @@ DELETE /api/v1/waf/geo/{rule_id}
 
 ```json
 {
-  "managed_rulesets": ["owasp-core", "injection-extended"]
+  "managed_rulesets": ["owasp-core", "injection-extended"],
+  "body": {
+    "enabled": true,
+    "max_bytes": 32768,
+    "methods": ["POST", "PUT", "PATCH"],
+    "content_types": ["application/json", "application/x-www-form-urlencoded", "text/*"],
+    "oversize_policy": "log",
+    "uninspectable_policy": "log",
+    "timeout_ms": 1000,
+    "inspect_unknown_length": false,
+    "decompress_gzip": false,
+    "decompress_brotli": false,
+    "decompress_zstd": false,
+    "decompress_deflate": false
+  }
 }
 ```
 
@@ -995,7 +1080,7 @@ DSL 仍然只检查 path/query/UA/Referer/Method/Header/IP，不读取请求体�
 - 按 `Surrogate-Key` / `Cache-Tag`
 - 全量清理（谨慎）
 
-控制面会把 purge 请求下发到在线 Edge；Edge 同时清理普通缓存和大对象缓存。
+控制面会把 purge 请求下发到在线 Edge；Edge 同时清理普通缓存和大对象缓存。控制面最多并行联系 16 个 Edge，慢节点或离线节点不会阻塞后续节点分发。
 
 #### 缓存预热
 
@@ -1027,12 +1112,18 @@ NODE_ID=edge-01
 AGENT_TOKEN=<节点令牌>
 CONTROL_URL=https://control.example.com
 AGENT_URL=http://<内网IP>:8082
+# 管理端口不要对公网开放：防火墙只放行控制面来源
 EDGE_ADMIN_LISTEN=0.0.0.0:8082
+# Prometheus 抓取 /__lagran/metrics 的专用令牌（留空回退 AGENT_TOKEN）
+# METRICS_TOKEN=
 PUBLIC_IP=<公网IP>
 ```
 
 3. 启动后观察心跳、版本、CPU/内存。
 4. 确保控制面能访问 `AGENT_URL`，否则 purge/config/cert/challenge 会失败。
+   心跳中的 `public_ip` 必须是 IP；`ip` 允许 IP 或 `IP:端口`（兼容不同 Agent）；
+   `agent_url` 必须是 http/https URL 且不能带凭据。任一字段不合法，整条心跳返回
+   400 且不会写入节点表。
 5. 在节点列表点击「升级」：控制面解析 GitHub Release，调用节点 `/__lagran/update`；Edge 写入更新请求，由 root 的 `lagran-edge-update.path/service` 下载、校验 SHA256、替换二进制并重启。
    - 需要 `install.sh edge` 安装 `lagran-edge-update` helper 与 systemd path 单元。
    - 首次启用该功能时，旧版 Edge 没有 `/__lagran/update` 端点，需要在节点上重新执行一次新版 `install.sh edge`；之后即可在控制台点击升级。
@@ -1162,17 +1253,22 @@ Control 的 CONTROL_PUBLIC_URL
 |---|---|
 | `EDGE_LISTEN` | 公共 HTTP，默认 `0.0.0.0:8081` |
 | `EDGE_HTTPS_LISTEN` | 公共 HTTPS，留空关闭 |
-| `EDGE_ADMIN_LISTEN` | 管理/Agent，默认 `127.0.0.1:8082` |
+| `EDGE_ADMIN_LISTEN` | 管理/Agent，默认 `127.0.0.1:8082`；管理端点（含 `/__lagran/metrics`）要求节点 token，metrics 也可用 `METRICS_TOKEN` |
 | `NODE_ID` | 必须与控制台节点一致 |
 | `AGENT_TOKEN` | 节点独立 token，不是全局 token |
+| `METRICS_TOKEN` | Prometheus 抓取 edge metrics 的专用令牌；留空回退 `AGENT_TOKEN` |
 | `CONTROL_URL` | 控制面地址 |
 | `AGENT_URL` | 控制面回调 Edge 的地址，必须是管理端口 |
+| `EDGE_ADMIN_TLS_CERT` / `EDGE_ADMIN_TLS_KEY` | 管理端口 TLS 证书链与私钥路径；两者必须同时设置 |
+| `EDGE_ADMIN_REQUIRE_TLS` | 为 true 时拒绝在明文管理端口推送证书私钥（需先配置 TLS） |
 | `PUBLIC_IP` | GeoDNS 使用 |
 | `CC_SYNC_INTERVAL` | 共享封禁同步间隔 |
 | `REDIS_URL` | CC 滑动窗口与普通域名限流共享 |
 | `CC_REDIS_PREFIX` | CC Redis key 前缀 |
 | `CC_REDIS_TIMEOUT_MS` | 单次跨节点 CC Redis 往返预算，默认 50ms；局域网 Redis 通常无需调整，跨地域链路需调大或接受回退到单机预算 |
 | `RATE_LIMIT_REDIS_PREFIX` | 普通限流 Redis key 前缀 |
+| `RATE_LIMIT_DOMAIN_GATE_FACTOR` | 域名级总闸相对单客户端限额的倍数，默认 20，范围 1–1000 |
+| `RATE_LIMIT_MAX_BUCKETS` | 限流桶硬上限，默认 100000；后台任务每分钟清理空闲桶 |
 | `CACHE_TTL` | 默认缓存 TTL |
 | `CACHE_BACKEND` | `memory` / `disk` / `hybrid` / `redis` / `l2`；`redis` 与 `l2` 当前等价，均启用本地 MemoryCache + Redis L2 |
 | `DISK_CACHE_DIR` | 普通磁盘缓存目录 |
@@ -2305,15 +2401,15 @@ Range: bytes=0-1,4-5
 
 缓存命中时：
 
-1. 计算所有段的最小 start 和最大 end，得到首尾包络；
-2. 对包络内的分片执行 `ChunkPlan`；
+1. 按 start 排序，合并重叠/相邻段；间隔不超过 2 个 chunk 的段也合并，超过 2 个 chunk 的间隔不填充；
+2. 对每个合并区间分别执行 `ChunkPlan`；
 3. 已缓存分片读磁盘，缺失分片按分片回源并写入；
 4. 从磁盘读取各段，构造 `multipart/byteranges` 响应。
 
 冷缓存时：
 
 - 先通过 HEAD（不支持时用 `bytes=0-0`）获取对象总长度；
-- 在首尾包络内做 chunk-aligned fill；
+- 对每个合并区间分别做 chunk-aligned fill，相隔较远的段不会拉成一个大回源区间；
 - 填充完成后再从磁盘构造 multipart 响应。
 
 响应格式：
@@ -2346,7 +2442,8 @@ Content-Range: bytes 0-1/<total>
 
 限制：
 
-- 冷请求的多段 Range 会填充首尾包络之间的所有缺失分片；如果两段相隔很远，可能触发填充上限并回退源站；
+- 冷请求的多段 Range 只填充各合并区间；间隔超过 2 个 chunk 不会填充中间空洞，避免为两个小段拉取超大回源区间；
+- 单个合并区间仍受 `LARGE_CACHE_FILL_MAX_BYTES` 和单对象上限约束，超过时回退源站；
 - `If-Range` 请求仍交给源站处理，不参与 large cache 多段拼接；
 - 普通小对象/未启用 large cache 时仍由源站处理多段请求。
 
@@ -2729,6 +2826,8 @@ POST /api/v1/prefetch
 
 - 控制面任务队列
 - 下发到在线 Edge
+- Edge 从本机 loopback 发起真实 GET；当 `EDGE_LISTEN` 绑定具体 IP 时，Pingora 会额外监听同端口的 loopback 地址
+- 内部预热请求即使 `TRUST_PROXY_HEADERS=false` 也会保留自己的 HTTPS 语义，不会被强制跳转成 301
 - Edge 执行真实 GET
 - 大对象会写入大缓存
 - 普通对象写入普通缓存
@@ -2819,6 +2918,37 @@ CACHE_KEY_IGNORE_HEADERS=accept-language,origin
 
 ---
 
+### 5.11 内容压缩
+
+可缓存回源请求统一使用 `Accept-Encoding: identity`，缓存主对象只保存 identity；
+压缩在下发阶段按客户端 `Accept-Encoding` 协商：
+
+```text
+支持：gzip、zstd、deflate（zlib 包装，RFC 1950）
+默认：仅 gzip
+同 q 值优先级：zstd > gzip > deflate
+```
+
+配置：
+
+```env
+EDGE_COMPRESSION=on
+# 逗号分隔；默认 gzip。启用 zstd/deflate 需显式列出。
+EDGE_COMPRESSION_ALGORITHMS=gzip,zstd,deflate
+EDGE_COMPRESSION_MIN_BYTES=1024
+EDGE_COMPRESSION_LEVEL=4      # gzip 1–9
+EDGE_ZSTD_LEVEL=3             # zstd 1–19
+EDGE_DEFLATE_LEVEL=4          # deflate 1–9
+```
+
+- 压缩发生在缓存写入之后，缓存命中同样按客户端编码下发；
+- gzip/zstd/deflate 各自有独立的预压缩内存副本缓存（`EDGE_COMPRESSED_CACHE_*`），
+  不同编码不会串用；
+- `Content-Encoding`、`Vary: Accept-Encoding` 与 ETag weaken 自动处理；
+- 206 / HEAD / 204 / `Cache-Control: no-transform` / 已编码源站响应不压缩；
+- 源站返回的已编码响应（包括 zstd/deflate/br）原样透传，不会解压后重新压缩；
+- `deflate` 使用 zlib 包装，不是 raw deflate。
+
 ## 6. WAF、CC 与共享封禁
 
 ### 6.1 CC 客户端聚合
@@ -2872,7 +3002,8 @@ CC_DOWNLOAD_MULTIPLIER=2
 
 ### 6.5 挑战
 
-- 使用现有 PoW 页面。
+- 使用现有 PoW 页面；页面先要求用户滑动按钮，松开后才开始 PoW 计算。
+- 计算中显示呼吸灯动画（不再显示进度条），通过后自动跳转并写 clearance cookie。
 - `CHALLENGE_SECRET` 多节点必须一致。
 - 挑战通过写 clearance cookie。
 - 挑战日志进入 WAF 事件，category 常见为 `cc` 或 `bot`。
@@ -2980,7 +3111,10 @@ Prometheus 指标包含：
 ```bash
 # 管理口
 curl -fsS http://127.0.0.1:8082/__lagran/health
-curl -fsS http://127.0.0.1:8082/__lagran/metrics
+# /__lagran/metrics 暴露逐域名流量，必须带节点 token 或 METRICS_TOKEN；
+# 两者都未配置时返回 401（本地调试可用 ALLOW_INSECURE_AGENT=true）。
+curl -fsS -H "X-Lagran-Agent-Token: $AGENT_TOKEN" \
+  http://127.0.0.1:8082/__lagran/metrics
 
 # 数据面健康
 curl -fsS -H 'Host: cdn.example.com' http://127.0.0.1:8081/__lagran/health
@@ -3326,7 +3460,7 @@ Accept-Ranges: bytes
 检查是否：
 
 - 请求带 `If-Range`
-- 多段 Range 的首尾包络超过填充上限（会透传）
+- 多段 Range 的某个合并区间超过填充上限（会透传）
 - 对象低于大缓存阈值
 - 规则 bypass
 - 带 Cookie/Authorization/no-store
@@ -3464,6 +3598,17 @@ invalid peer certificate: UnknownIssuer
 - 证书已过期
 - 前置代理终止 TLS
 
+其中「中间证书链未发送」会被单独识别为**警告**而不是失败：控制面仍报告无法用系统根证书完成校验，
+但检测到证书里存在可用的 AIA 补全地址时，会把该项标记为 `warning`，界面显示为黄色警告卡：
+
+```text
+警告：证书链缺少中间证书，已检测到可用的 AIA 补全地址。
+浏览器可能自动补全，但部分移动端/API 客户端仍会失败，建议在源站配置完整证书链。
+```
+
+控制面**不会**把 AIA 下载到的中间证书塞进 `RootCertStore` 后重试：中间证书不是信任锚点，
+这样做在 Rustls 下仍然会报 `UnknownIssuer`，只会掩盖真实问题。正确做法是让源站发送完整证书链。
+
 检查：
 
 ```bash
@@ -3498,12 +3643,21 @@ openssl s_client -connect cdn.example.com:443 -servername cdn.example.com \
 
 普通用户请求管理员接口会返回 403：
 
-- `/api/v1/nodes`
+- `/api/v1/nodes`（完整节点列表；含 agent_url、令牌状态和节点地址）
 - `/api/v1/audit`
 - 节点离线告警
 - 全局节点/用户管理
 
 控制台会按角色隐藏入口，但 API 仍会校验。
+
+大屏监控和配置发布只需要节点名称/区域/城市/在线状态/负载，不再调用管理员节点列表，
+而是使用任意登录用户可读的脱敏接口：
+
+```text
+GET /api/v1/nodes/public-summary
+```
+
+该响应不包含 `agent_url`、`auth_token`、`edge_profile`、`ip`、`public_ip`，避免普通用户看到基础设施凭证。
 
 ### 9.14 数据库/迁移
 
@@ -3651,7 +3805,7 @@ cd apps/frontend && npm run generate
 
 - 普通缓存以完整对象为单位；大对象支持 partial Range segment，但仅覆盖已请求区间。
 - 大对象完整 GET 需要 `complete=true`；partial 不能拼接为完整响应。
-- 大对象多段 Range 已在 large cache 支持 multipart 缓存响应；冷请求的填充范围是首尾包络，跨度过大或超过填充上限时回退源站透传。
+- 大对象多段 Range 已在 large cache 支持 multipart 缓存响应；冷请求按离散区间填充，间隔超过 2 个 chunk 不会合并，某个区间超过填充上限时回退源站透传。
 - `no-cache` 响应不进入共享缓存；请求 no-cache、`max-age=0` 有 validator 时走条件请求 304 复用，无 validator 时回源。
 - `only-if-cached`、`min-fresh`、`max-stale`、`stale-if-error` 尚未完整实现；请求 no-cache 选择直接回源。
 - 修改缓存规则/配置不会自动删除旧缓存。

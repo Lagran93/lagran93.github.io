@@ -30,6 +30,10 @@ cargo run -p control
 # 3. 边缘端（支持 HTTPS 回源）
 ORIGIN_URL=https://example.com cargo run -p edge
 
+#    这一步不设 CONTROL_URL，边缘进入「单源模式」：任意 Host 都由 ORIGIN_URL 服务。
+#    自阶段 3 起该模式走 Pingora 原生路径（不再是 legacy 进程内引擎），响应带
+#    x-lagran-datapath: pingora；一旦控制面下发真实域名，单源默认条目即被遮蔽。
+
 # 4. 前端
 cd apps/frontend
 npm install
@@ -204,10 +208,17 @@ curl -k https://127.0.0.1:8443/
 
 ### 自动签发（Let's Encrypt）
 ```bash
+# 提交任务：返回 202 + job_id（签发在控制面后台执行，HTTP 请求不再阻塞）
 curl -X POST http://127.0.0.1:8080/api/v1/certs/issue \
   -H "Authorization: Bearer $TOKEN" \
   -H 'content-type: application/json' \
   -d '{"domain_name":"cdn.example.com","provider":"letsencrypt","push_to_edges":true}'
+
+# 轮询结果：status = pending | running | succeeded | failed
+curl http://127.0.0.1:8080/api/v1/certs/jobs/<job_id> -H "Authorization: Bearer $TOKEN"
+
+# 进行中的任务列表（控制台刷新后据此恢复进度条）
+curl http://127.0.0.1:8080/api/v1/certs/jobs -H "Authorization: Bearer $TOKEN"
 ```
 
 - `provider`：`letsencrypt`（默认，生产）、`letsencrypt-staging`、`dev`
@@ -216,6 +227,8 @@ curl -X POST http://127.0.0.1:8080/api/v1/certs/issue \
 - 控制面每 6 小时检查 `auto_renew` 且在 30 天内到期的 Let's Encrypt 证书并自动续期
 - 泛域名 HTTP-01 不支持；泛域名需 DNS-01（未实现）
 - 开发可用 `provider: "dev"` 生成本地 rcgen 自签证书
+- 任务状态是进程内的：控制面重启后轮询返回 `404`，此时重新提交即可（未落地的证书仍会被续期任务重试）
+- 同域名 + 同 provider 的并发提交复用同一任务；全局最多 8 个并发签发，超出返回 `429`
 
 ## 域名高级设置 / 预热 / 分域统计
 
@@ -406,13 +419,16 @@ score = weight
 ```
 
 返回 `primary` / `backup` / `candidates`（前 5）与 `ttl`（`SCHEDULE_TTL`，默认 30s）。
-客户端省份/运营商可通过查询参数覆盖，适合 DNS 插件已经解析好 ECS 的场景。
+客户端地理信息由 `ip` / `subnet`（ECS）推导；`country` / `province` / `city` / `isp`
+覆盖参数只对管理员预览接口 `/api/v1/schedule/test` 生效，agent 接口忽略它们（避免节点
+令牌把调度钉到指定节点）。agent 响应的 `candidates[].public_ip` 被置空，`primary` /
+`backup` 仍返回公网 IP 供 DNS 应答。
 
 ### 接口
 
 | 方法 | 路径 | 鉴权 | 说明 |
 |---|---|---|---|
-| GET | `/api/v1/schedule?domain=&ip=&subnet=&province=&isp=` | agent token | DNS 插件/SDK 调用 |
+| GET | `/api/v1/schedule?domain=&ip=&subnet=` | agent token | DNS 插件/SDK 调用；忽略 geo 覆盖参数 |
 | POST | `/api/v1/schedule/test` | 登录 admin | 控制台「调度测试」 |
 
 `tools/dns/powerdns-pipe.sh` 是最小 PowerDNS pipe backend 示例，配置见
@@ -540,7 +556,8 @@ bash tests/integration/cache-rules.sh
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET/POST | `/api/v1/nodes` | 列表 / 预注册 |
+| GET/POST | `/api/v1/nodes` | 管理员节点列表 / 预注册（含 agent_url、令牌状态） |
+| GET | `/api/v1/nodes/public-summary` | 任意登录用户的脱敏节点摘要（名称、区域、城市、状态、负载；无地址/令牌） |
 | GET/PUT/DELETE | `/api/v1/nodes/{id}` | 详情（含令牌与命令）/ 编辑 / 删除 |
 | POST | `/api/v1/nodes/{id}/status` | `{"enabled":false}` 停用，`true` 启用 |
 | POST | `/api/v1/nodes/heartbeat` | 边缘心跳（agent token） |
@@ -676,7 +693,12 @@ CC_SYNC_INTERVAL=5   # 共享封禁拉取间隔（秒），最小 2
 
 - `TRUST_PROXY_HEADERS=true` 时 WAF 信任 `X-Forwarded-For` 的第一个地址。
   只有边缘前面是可信代理（SLB/网关）时才可开启，否则攻击者可以伪造白名单 IP。
-- 当前不做请求体检查（WAF 在读取 body 之前执行），不支持正则，也没有 IP 信誉库/地域封禁。
+- 请求体检查需按域名开启（`PUT /waf` 的 `body` 字段）：默认只检查带
+  `Content-Length` 的 POST/PUT/PATCH JSON/form/text body，硬上限 64 KiB；可显式开启
+  chunked/无长度读取（超过上限 413）、gzip/br/zstd/deflate 解压检查（解压后上限
+  256 KiB），
+  以及 multipart 文本 part 扫描和 Expect: 100-continue。
+  不支持正则，也没有 IP 信誉库/地域封禁。
 - 安全级别「攻击中」会质询所有非静态资源的 GET/HEAD，包括 API 请求；这类客户端无法执行 JS 时会收到 403，
   建议仅在应急时开启，或配合放行规则豁免 API 路径。
 
@@ -700,6 +722,7 @@ CC_SYNC_INTERVAL=5   # 共享封禁拉取间隔（秒），最小 2
 | `LOG_RETENTION_DAYS` | `30` | 访问日志/指标保留天数，0=不清理 |
 | `ALLOW_INSECURE_AGENT` | `false` | 边缘 `AGENT_TOKEN` 为空时仍放行管理接口（仅本地） |
 | `AGENT_TOKEN` / 节点令牌 | — | 生产必须配置；空 token 时管理接口返回 401 |
+| `METRICS_TOKEN` | 空（回退 `AGENT_TOKEN`） | 边缘 `/__lagran/metrics` 的专用抓取令牌；两者都为空时该端点返回 401 |
 
 密码策略：注册至少 8 位且含字母与数字。登录/注册按邮箱约 60 秒内最多 20 次。
 

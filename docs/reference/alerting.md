@@ -15,6 +15,21 @@ Edge 暴露 Prometheus 指标：
 /__lagran/metrics
 ```
 
+该端点包含逐域名的请求与字节数，必须鉴权：优先使用 `METRICS_TOKEN`
+（`X-Lagran-Metrics-Token` 或 `Authorization: Bearer`），未配置时回退节点
+`AGENT_TOKEN`；两者都为空时返回 401。Prometheus 抓取配置示例：
+
+```yaml
+scrape_configs:
+  - job_name: lagran-edge
+    metrics_path: /__lagran/metrics
+    authorization:
+      type: Bearer
+      credentials: <METRICS_TOKEN 或节点 AGENT_TOKEN>
+    static_configs:
+      - targets: ['127.0.0.1:8082']
+```
+
 ## 核心规则
 
 ```yaml
@@ -69,6 +84,41 @@ groups:
         annotations:
           summary: 回源错误率升高
           description: 检查源站健康、DNS、TLS、502/504 与连接池。
+
+      - alert: LagranWafBodyErrors
+        expr: sum(rate(lagran_edge_waf_body_errors_total[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: WAF 请求体读取/解压失败
+          description: 检查慢速 body、客户端长度不一致、gzip 损坏与 WAF_BODY_TIMEOUT_MS。
+
+      - alert: LagranWafBodySkipRatio
+        expr: |
+          sum(rate(lagran_edge_waf_body_skipped_total[5m]))
+          /
+          clamp_min(
+            sum(rate(lagran_edge_waf_body_inspected_total[5m]))
+            + sum(rate(lagran_edge_waf_body_skipped_total[5m])),
+            1
+          )
+          > 0.3
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: 请求体检查跳过比例过高
+          description: 检查是否大量 chunked/gzip/multipart/超限请求；确认策略是误放行还是预期。
+
+      - alert: LagranWafBodyBlockSpike
+        expr: sum(rate(lagran_edge_waf_body_blocked_total[5m])) > 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: 请求体命中 WAF 的数量突增
+          description: 查看 WAF 事件中的 body 命中类别，确认是攻击还是规则误报。
 ```
 
 ## 访问日志补充
