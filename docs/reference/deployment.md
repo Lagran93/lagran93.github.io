@@ -38,11 +38,12 @@ title: "完整部署手册"
 ```
                     ┌──────────────────────────────┐
  console.example.com│  Caddy/Nginx :443              │
-                    │  /opt/lagran/web 静态前端      │
+                    │  全部请求 → 127.0.0.1:8080     │
                     └──────────────┬───────────────┘
-                                   │ /api/* 反代
+                                   │ /、/_nuxt/*、/api/*
                     ┌──────────────▼───────────────┐
                     │  lagran-control :8080        │
+                    │  内嵌控制台前端 + API         │
                     │  PostgreSQL :5432            │
                     │  Redis :6379（可选）          │
                     └───────┬─────────────┬─────────┘
@@ -70,9 +71,9 @@ title: "完整部署手册"
 | 用途 | 域名 | 指向 |
 |---|---|---|
 | 控制台 | `console.example.com` | 控制台服务器公网 IP |
-| DNS Zone | `edge.lagran.net` | 权威 DNS |
-| DNS NS | `ns1.edge.lagran.net`、`ns2.edge.lagran.net` | 两台 DNS 的 glue A |
-| 客户 CDN | `cdn.example.com` | CNAME 到 `edge.lagran.net` |
+| DNS Zone | `edge.lagranedge.com` | 权威 DNS |
+| DNS NS | `ns1.edge.lagranedge.com`、`ns2.edge.lagranedge.com` | 两台 DNS 的 glue A |
+| 客户 CDN | `cdn.example.com` | CNAME 到 `edge.lagranedge.com` |
 
 IP 示例：
 
@@ -198,16 +199,15 @@ npm ci
 npm run generate
 ```
 
-产物在 `.output/public/`。控制台安装到反向代理静态目录：
+产物在 `.output/public/`。`apps/control/build.rs` 会把它整体嵌入 `lagran-control`
+（`include_bytes!`），所以：
 
-```bash
-sudo mkdir -p /opt/lagran/web
-sudo rsync -a --delete .output/public/ /opt/lagran/web/
-sudo chown -R root:root /opt/lagran/web
-sudo chmod -R a+rX /opt/lagran/web
-```
+- 从源码构建 control 时，必须先完成这一步再 `cargo build`；
+- **不需要**再拷贝到 `/opt/lagran/web`，反向代理也**不要**配置 `root`/`try_files`；
+- 运行中的控制面自己提供 `/`、`/_nuxt/*`、`/domains` 等 SPA 路由，`/api/*` 同样由它处理。
 
-静态文件只需要可读，不依赖 Caddy/Nginx 的运行用户；这样两种反代都能直接使用。
+只有使用旧版二进制、或想用外部 Web 服务器单独托管控制台时，才需要 `/opt/lagran/web`
+（`install.sh frontend` 仍会安装一份，属于可选的兼容方式）。
 
 ---
 
@@ -910,12 +910,12 @@ curl -s http://127.0.0.1:8080/health
 
 ### 4.6 反向代理与控制台
 
-控制台静态文件与 `/api/*` 由同一个域名提供：
+控制台前端已经内嵌在 `lagran-control` 二进制里，反向代理只需要把**全部请求**转给
+控制面，不再需要静态文件目录：
 
 ```text
 浏览器
-  ├── /            → /opt/lagran/web 静态文件（SPA）
-  └── /api/*       → 127.0.0.1:8080（lagran-control）
+  └── console.example.com → Caddy/Nginx → 127.0.0.1:8080（lagran-control，内嵌 SPA + /api/*）
 ```
 
 反向代理二选一即可：**Caddy（推荐，自动 HTTPS）** 或 **Nginx（已有 Nginx 体系时）**。
@@ -926,8 +926,10 @@ curl -s http://127.0.0.1:8080/health
 - `console.example.com` 的 A/AAAA 记录已指向本机；
 - 公网 80/443 可访问（80 用于 ACME/重定向，443 用于控制台）；
 - 控制面只监听 `127.0.0.1:8080`（`CONTROL_BIND=127.0.0.1:8080`）；
-- 前端已构建到 `/opt/lagran/web`（见第 3.3 节）；
+- **不要**再为控制台配置 `root`/`try_files`/`file_server`：前端由控制面返回；
 - 反向代理与控制面同机时，控制面默认信任 `127.0.0.1/::1` 的转发头。
+
+完整示例文件：[docs/examples/Caddyfile](https://github.com/Lagran93/Lagran/blob/main/docs/examples/Caddyfile)、[docs/examples/nginx.conf](https://github.com/Lagran93/Lagran/blob/main/docs/examples/nginx.conf)。
 
 #### 4.6.1 Caddy（推荐）
 
@@ -969,18 +971,11 @@ sudo systemctl disable --now nginx 2>/dev/null || true
 console.example.com {
     encode zstd gzip
 
-    @api path /api/* /health /ready
-    handle @api {
-        reverse_proxy 127.0.0.1:8080 {
-            header_up Host {host}
-            header_up X-Real-IP {remote_host}
-        }
-    }
-
-    handle {
-        root * /opt/lagran/web
-        try_files {path} /index.html
-        file_server
+    # control 二进制已内嵌前端：/、/_nuxt/*、/domains、/api/* 全部转发，
+    # 不要再写 root / try_files / file_server。
+    reverse_proxy 127.0.0.1:8080 {
+        header_up Host {host}
+        header_up X-Real-IP {remote_host}
     }
 
     header {
@@ -999,21 +994,16 @@ console.example.com {
 }
 ```
 
-Caddyfile 参数说明：
+与仓库里的示例文件 [docs/examples/Caddyfile](https://github.com/Lagran93/Lagran/blob/main/docs/examples/Caddyfile) 一致。参数说明：
 
 | 指令/参数 | 详细说明 |
 |---|---|
 | `email` | Caddy 控制台证书的 ACME 账号邮箱；与「证书管理」里的 Let's Encrypt 证书无关。可省略。 |
 | `console.example.com` | 站点地址；Caddy 自动申请/续期 HTTPS 证书。域名必须先解析到本机，80/443 可访问。 |
-| `encode zstd gzip` | 对静态资源做压缩。 |
-| `@api path /api/* /health /ready` | 命名匹配器：API、健康检查与就绪检查。 |
-| `handle @api` | API 请求走反代；`handle` 之间互斥，顺序影响匹配。 |
-| `reverse_proxy 127.0.0.1:8080` | 转发到控制面。 |
+| `encode zstd gzip` | 压缩响应（内嵌静态资源与 API JSON）。 |
+| `reverse_proxy 127.0.0.1:8080` | **全部请求**转发给控制面：前端由二进制内嵌，不再需要静态目录和 SPA 回退。 |
 | `header_up Host {host}` | 保留原始 Host；`CONTROL_PUBLIC_URL` 未设置时安装命令依赖它。 |
 | `header_up X-Real-IP {remote_host}` | 传真实客户端 IP；Caddy 会自动设置 `X-Forwarded-For`/`X-Forwarded-Proto`。控制面默认信任本机回环代理；Caddy 不在本机时需设置 `TRUSTED_PROXIES`。 |
-| `root * /opt/lagran/web` | 前端静态文件根目录。 |
-| `try_files {path} /index.html` | SPA 路由回退；避免刷新 `/domains` 等路径 404。 |
-| `file_server` | 提供静态文件。 |
 | `header` | 安全响应头；`-Server` 移除 Caddy 版本标识。 |
 | `log` | 访问日志与滚动策略。 |
 
@@ -1132,6 +1122,7 @@ sudo chmod 0755 /etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh
 
 ```nginx
 # /etc/nginx/sites-available/lagran-console
+# 与仓库里的 docs/examples/nginx.conf 一致。
 server {
     listen 80;
     listen [::]:80;
@@ -1163,11 +1154,10 @@ server {
     # add_header Strict-Transport-Security "max-age=31536000" always;
 
     server_tokens off;
-    root /opt/lagran/web;
-    index index.html;
-    client_max_body_size 20m;
+    # 证书 / WAF 规则包上传
+    client_max_body_size 32m;
 
-    # 可选：压缩静态资源与 API JSON
+    # 可选：压缩控制面返回的静态资源与 API JSON
     gzip on;
     gzip_vary on;
     gzip_min_length 1024;
@@ -1179,43 +1169,18 @@ server {
     add_header X-Frame-Options SAMEORIGIN always;
     add_header Referrer-Policy strict-origin-when-cross-origin always;
 
-    # 控制面 API 与健康检查
-    location ^~ /api/ {
+    # control 二进制已内嵌前端：/、/_nuxt/*、SPA 路由与 /api/* 全部转发，
+    # 不要再配置 root / try_files / 静态缓存 location。
+    location / {
         proxy_pass http://127.0.0.1:8080;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_connect_timeout 5s;
         proxy_read_timeout 120s;
         proxy_send_timeout 120s;
-    }
-
-    location = /health {
-        proxy_pass http://127.0.0.1:8080;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-    }
-
-    location = /ready {
-        proxy_pass http://127.0.0.1:8080;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-    }
-
-    # SPA 路由回退：刷新 /domains、/waf 等路径不能 404
-    location / {
-        try_files $uri $uri/ /index.html;
-    }
-
-    # 静态资源缓存（不带 hash 的入口文件仍走上面的 location /）
-    location ~* \.(?:js|css|png|jpg|jpeg|gif|svg|ico|woff2?)$ {
-        expires 1h;
-        access_log off;
     }
 }
 ```
@@ -1229,7 +1194,7 @@ sudo systemctl reload nginx
 curl -I https://console.example.com/
 curl -s https://console.example.com/health
 curl -s -o /dev/null -w '%{http_code}\n' https://console.example.com/api/v1/auth/login
-# 405（方法不允许）说明请求已经到达控制面，而不是被静态文件吞掉
+# 405（方法不允许）说明请求已经到达控制面，而不是被旧的静态站点配置吞掉
 ```
 
 续期检查：
@@ -1271,15 +1236,18 @@ POST https://console.example.com/api/v1/auth/login
 [POST] "http://localhost:8080/api/v1/auth/login": Failed to fetch
 ```
 
-重新构建：
+重新构建（前端会被嵌入 control 二进制，所以必须重建并替换 control）：
 
 ```bash
 cd apps/frontend
 rm -rf .output
 npm run generate
+cd ../control && cargo build --release -p control
+sudo install -m 0755 target/release/lagran-control /usr/bin/lagran-control
+sudo systemctl restart lagran-control
 ```
 
-上传后浏览器 **Ctrl + Shift + R** 硬刷新。
+浏览器 **Ctrl + Shift + R** 硬刷新。
 
 `NUXT_PUBLIC_API_BASE` 说明：
 
@@ -1492,8 +1460,8 @@ RUST_LOG=edge=info,tower_http=warn
 | `NODE_REGION` | 否 | `local` | 区域标签，首次心跳写入；控制台已填非空区域时不会被心跳覆盖。 |
 | `PUBLIC_IP` | 调度必填 | 空 | 节点公网 IP，随心跳上报，DNS 调度返回这个地址。必须是对用户可访问的 IP。 |
 | `AGENT_URL` | 是 | 根据 `EDGE_ADMIN_LISTEN` / `EDGE_LISTEN` 推导 | 控制面回调边缘的地址（purge、证书、ACME）。应指向 **`EDGE_ADMIN_LISTEN` 管理端口**，例如 `http://IP:8081`；控制面必须能访问。 |
-| `EDGE_LISTEN` | 是 | `0.0.0.0:8081` | Pingora 公共 HTTP 监听：CDN 用户流量、WAF challenge verify、ACME HTTP-01 challenge。生产用 80。绑定具体 IP 时，Edge 会额外监听同端口的 loopback 地址，供内部缓存预热使用。 |
-| `EDGE_ADMIN_LISTEN` | 推荐 | 空 | 管理面监听：purge、证书加载、ACME challenge 下发、access-log、metrics。与控制面通信使用此端口；**不要对公网开放**，只允许控制面来源 IP（见「防火墙」）。为空时兼容旧模式，管理接口仍留在数据面。所有管理端点都要求节点 token；metrics 也可用 `METRICS_TOKEN`。 |
+| `EDGE_LISTEN` | 是 | 代码 `0.0.0.0:8081`，示例 `0.0.0.0:80` | Pingora 公共 HTTP 监听：CDN 用户流量、WAF challenge verify、ACME HTTP-01 challenge。**必须与 `EDGE_ADMIN_LISTEN` 不同端口**，否则启动报 `EDGE_ADMIN_LISTEN must differ from EDGE_LISTEN`；生产用 80。绑定具体 IP 时，Edge 会额外监听同端口的 loopback 地址，供内部缓存预热使用。 |
+| `EDGE_ADMIN_LISTEN` | 推荐 | 空（示例 `127.0.0.1:8081`） | 管理面监听：purge、证书加载、ACME challenge 下发、access-log、metrics。与控制面通信使用此端口；**不要对公网开放**，只允许控制面来源 IP（见「防火墙」）。为空时兼容旧模式，管理接口仍留在数据面。所有管理端点都要求节点 token；metrics 也可用 `METRICS_TOKEN`。 |
 | `EDGE_ADMIN_TLS_CERT` / `EDGE_ADMIN_TLS_KEY` | 否 | 空 | 管理端口的 TLS 证书链/私钥 PEM 路径，必须同时设置。设置后管理面只接受 HTTPS，控制面需配置 `AGENT_TLS_CA_FILE`（自签/内部 CA 时）。 |
 | `EDGE_ADMIN_REQUIRE_TLS` | 否 | `false` | 为 `true` 时，明文管理面会拒绝 `/certs/load`（证书私钥推送），启动时要求同时配置管理面 TLS。 |
 | `EDGE_HTTPS_LISTEN` | 否 | 空 | Pingora 公共 HTTPS 监听。生产用 `0.0.0.0:443`，需要已同步证书。为空表示不启用 TLS。 |
@@ -1521,69 +1489,49 @@ RUST_LOG=edge=info,tower_http=warn
 | `CC_SYNC_INTERVAL` | 否 | `5` | 跨节点共享 CC 封禁拉取间隔（秒，最小 2）。 |
 | `RUST_LOG` | 否 | `edge=debug,tower_http=info` | 日志级别。注意二进制自身的目标是 `lagran_edge`，只写 `edge=...` 会过滤掉它（启动摘要、CC 跨节点状态、优雅关闭都会消失，而 `edge::cache` 等库日志照常输出）。要看到全部，用 `lagran_edge=info,edge=info,tower_http=info`。 |
 
-### 5.2.1 用「新增 Edge 向导」生成 edge.env
+### 5.2.1 用 deb/rpm 包接入 Edge 节点
 
-控制台左侧「边缘节点 → 新增节点」提供五步向导，按节点硬件生成一份可直接落地的
-`edge.env`，适合不想手算缓存容量和超时参数的运维者：
-
-1. **节点身份**：节点名称、区域、公网 IP 与部署方式。选择「控制面在另一台机器」时，
-   向导把 `AGENT_URL` 设为 `http://<公网IP>:8081`，并让 `EDGE_ADMIN_LISTEN` 跟随它
-   绑定到该 IP 的 8081（不会生成 `0.0.0.0`）；选择「同机」时两者都使用
-   `127.0.0.1:8081`。管理端口仍需用防火墙限制到控制面来源。
-2. **硬件画像**：CPU / 内存 / 磁盘 / 磁盘类型 / 出口带宽 / 业务类型，以及节点角色
-   （普通边缘或 Origin Shield）。Shield 会自动写入 `EDGE_SHIELD_DISABLED=true`。
-3. **容量规划**：展示每个容量参数的推导依据（L1/L2/L3 缓存、分片、回源超时等）。
-   双击「取值」列可直接修改数值参数或大对象缓存开关；字节类参数支持 `1M` / `4M` / `1G`
-   写法（1M = 1024×1024 字节）。点击输入框外部或按 Enter 确认，Esc 取消。修改值会随
-   节点画像保存，详情页和后续生成的配置都会沿用。
-4. **生成配置**：注册节点并展示节点令牌。`CONTROL_URL` 由控制面按
-   `CONTROL_PUBLIC_URL`（或请求 Host）解析，不会再误用浏览器地址。该步骤只保留
-   一个「一键安装命令」和「下载 edge.env」按钮：命令用节点令牌从
-   `GET /api/v1/edge/config?edge=<NODE_ID>` 拉取配置到 `/etc/lagran/edge.env`，
-   再执行 `install.sh edge` 并重启；令牌和节点名已经替换成本节点的值。
-5. **上线验证**：轮询节点状态，并给出节点侧 `check-config` / 健康检查 / journalctl 命令。
-
-向导会：
-- 把每个值钳制到 `apps/edge/src/config/mod.rs` 接受的范围，避免 Edge 启动时静默改写；
-- 自动生成 `CHALLENGE_SECRET` 并写入节点画像，后续节点会复用它，避免跨节点质询失败；
-- 从已有节点复用 `REDIS_URL` / `CHALLENGE_SECRET` / `WAF_RULEPACK_SECRET`；
-- 在控制面没有配置 `WAF_RULEPACK_SECRET` 时给出明确警告（此时 Edge 会拒绝签名规则包）。
-
-生成的文件可以直接替换 `/etc/lagran/edge.env`：
+控制台左侧「边缘节点 → 添加 Edge 节点」只需要两个输入：节点名称（`NODE_ID`）和区域
+（`NODE_REGION`）。注册后控制台返回节点令牌，并生成 apt / dnf 一键安装命令：
 
 ```bash
-sudo install -m 600 ./edge-<节点名>.env /etc/lagran/edge.env
-sudo sh -c 'set -a; . /etc/lagran/edge.env; set +a; exec /opt/lagran/bin/lagran-edge check-config'
-sudo systemctl restart lagran-edge
+# Debian / Ubuntu
+curl -fsSL -o /tmp/lagran-edge_<version>_amd64.deb \
+  'https://github.com/<repo>/releases/download/v<version>/lagran-edge_<version>_amd64.deb' \
+  && sudo env NODE_ID='edge-hk-01' NODE_REGION='cn-hongkong' \
+       CONTROL_URL='https://console.example.com' PUBLIC_IP='203.0.113.21' \
+       AGENT_TOKEN='<节点令牌>' \
+       apt install -y /tmp/lagran-edge_<version>_amd64.deb
+
+# RHEL / Fedora / openSUSE
+curl -fsSL -o /tmp/lagran-edge-<version>-<release>.x86_64.rpm \
+  'https://github.com/<repo>/releases/download/v<version>/lagran-edge-<version>-<release>.x86_64.rpm' \
+  && sudo env NODE_ID='edge-hk-01' NODE_REGION='cn-hongkong' \
+       CONTROL_URL='https://console.example.com' PUBLIC_IP='203.0.113.21' \
+       AGENT_TOKEN='<节点令牌>' \
+       dnf install -y /tmp/lagran-edge-<version>-<release>.x86_64.rpm
 ```
 
-> 向导只负责生成文件；`install.sh edge` 在发现 `/etc/lagran/edge.env` 已存在时不会覆盖它，
-> 因此也可以先放配置再补装二进制。
+- `CONTROL_URL` 由控制面按 `CONTROL_PUBLIC_URL`（或请求 Host）解析，`AGENT_TOKEN` 是本次
+  注册生成的节点令牌；两者都由控制台自动填入，不需要手工拼。
+- 安装包以这些环境变量生成 `/etc/lagran/edge.env`（`root:lagran-edge 0640`），其余参数取
+  `/usr/share/lagran-edge/edge.env.template` 的默认值（80 / 443 / 8081 监听、memory 缓存、
+  大对象缓存关闭、`WAF_RULEPACK_SECRET` 与控制面内置值一致等）。模板与 `edge.env.example`
+  同构（相同的分节与注释），装好后可以直接对照 example 调整。
+- 公网 IP 同时决定 GeoDNS 返回的地址和默认的 `AGENT_URL`：控制台填了公网 IP 会自动补
+  `http://<公网IP>:8081`，并把 `PUBLIC_IP` 一起写进安装命令；留空则由首次心跳按来源地址推导。
+- 安装完成后 `lagran-edge.service` 与 `lagran-edge-update.path` 自动启用；节点首次心跳后
+  约 15 秒在列表中变为在线。
+- 需要覆盖默认值时，在同一个 `sudo env` 里追加 `EDGE_LISTEN`、`EDGE_HTTPS_LISTEN`、
+  `EDGE_ADMIN_LISTEN`、`PUBLIC_IP`、`AGENT_URL`、`REDIS_URL`、`WAF_RULEPACK_SECRET`、
+  `CHALLENGE_SECRET`。管理面默认监听 `0.0.0.0:8081`，务必用防火墙限制为仅控制面可达。
+- 已经存在 `/etc/lagran/edge.env` 时只更新显式传入的键，其余内容和自定义项保留。
+- 安装脚本失败时包管理器返回非零；修正后重新执行
+  `sudo /usr/lib/lagran-edge/configure`（环境变量同样生效）。
 
-#### 节点拉取自身配置
-
-向导保存节点画像时，会把渲染好的 `edge.env` 一并存入该节点的 `edge_profile`。
-节点可以用自己的令牌拉取：
-
-```bash
-curl -fsSL   -H "X-Lagran-Agent-Token: <节点令牌>"   "https://console.example.com/api/v1/edge/config?edge=<NODE_ID>"   -o /etc/lagran/edge.env
-```
-
-接口行为：
-
-| 情况 | 返回 |
-|---|---|
-| 令牌有效且 `edge` 与令牌绑定的节点一致 | `200 text/plain`，响应带 `Cache-Control: no-store` |
-| 缺少/无效令牌 | `401` |
-| `edge` 与令牌绑定的节点不一致 | `403` |
-| 节点不存在 | `404` |
-| 节点没有保存过渲染后的配置文件 | `409`（重新保存一次节点画像即可） |
-
-返回内容包含节点令牌和共享 WAF/质询密钥，必须只通过受控通道传输。控制台的节点
-列表/详情接口不再返回渲染后的 `env`，只有这个按节点令牌鉴权的接口会返回，且响应带
-`Cache-Control: no-store`；节点侧安装命令用 `umask 077` 写文件，避免配置文件短暂
-处于全局可读状态。旧节点如果没有保存过渲染配置，在控制台节点详情里点一次
-「保存画像」，或重新走一遍向导即可补齐。
+> 控制面不再生成或存储 `edge.env`，也不再提供按节点令牌拉取配置的 `/edge/config`
+> 接口；节点配置完全由安装包在本地生成。节点详情页仍会展示当前令牌和同一组安装命令，
+> 便于重装或换机。
 
 ### 5.2.2 管理面 TLS（自签证书示例）
 
@@ -1635,12 +1583,12 @@ sudo chown root:lagran-edge /etc/lagran/admin/edge-01.key
 
 ```env
 # 管理面绑定控制面可达的内网地址；不要 0.0.0.0
-EDGE_ADMIN_LISTEN=10.0.0.21:8082
+EDGE_ADMIN_LISTEN=10.0.0.21:8081
 EDGE_ADMIN_TLS_CERT=/etc/lagran/admin/edge-01.crt
 EDGE_ADMIN_TLS_KEY=/etc/lagran/admin/edge-01.key
 # 证书/私钥未配置时启动直接失败；同时拒绝明文管理面的证书推送
 EDGE_ADMIN_REQUIRE_TLS=true
-AGENT_URL=https://10.0.0.21:8082
+AGENT_URL=https://10.0.0.21:8081
 ```
 
 控制面侧只需要 CA 证书（**不要**拷 CA/节点私钥）：
@@ -1655,7 +1603,7 @@ sudo install -m 0644 edge-admin-ca.crt /etc/lagran/edge-admin-ca.pem
 AGENT_TLS_CA_FILE=/etc/lagran/edge-admin-ca.pem
 ```
 
-控制台创建/编辑该节点时，`Agent URL` 填 `https://10.0.0.21:8082`。如果 `AGENT_URL`
+控制台创建/编辑该节点时，`Agent URL` 填 `https://10.0.0.21:8081`。如果 `AGENT_URL`
 用域名而不是 IP，必须**显式**设置 `EDGE_ADMIN_LISTEN` 为控制面可达地址（不要让控制面
 从域名推导，否则会退化为 `127.0.0.1:<port>`），并确保 DNS 在控制面可解析。
 
@@ -1668,8 +1616,8 @@ sudo journalctl -u lagran-edge -n 20 | grep -i "management listener"
 
 # 在 Edge 本机：证书链与健康检查
 curl --cacert /etc/lagran/admin/edge-admin-ca.crt \
-  https://10.0.0.21:8082/__lagran/health
-echo | openssl s_client -connect 10.0.0.21:8082 -servername edge-01.internal \
+  https://10.0.0.21:8081/__lagran/health
+echo | openssl s_client -connect 10.0.0.21:8081 -servername edge-01.internal \
   -CAfile /etc/lagran/admin/edge-admin-ca.crt 2>/dev/null \
   | grep "Verify return code"
 # 期望：Verify return code: 0 (ok)
@@ -1686,7 +1634,7 @@ sudo journalctl -u lagran-control -n 20 | grep -i "private CA"
 # 在控制面机器上：模拟一次真实回调（节点令牌从控制台/节点 env 获取）
 curl --cacert /etc/lagran/edge-admin-ca.pem \
   -H "X-Lagran-Agent-Token: $AGENT_TOKEN" \
-  -X POST https://10.0.0.21:8082/__lagran/config/reload
+  -X POST https://10.0.0.21:8081/__lagran/config/reload
 # 期望：{"ok":true,"reloading":true}
 ```
 
@@ -1717,9 +1665,9 @@ openssl x509 -req -in wildcard-edge.csr \
 各节点 `edge.env`：
 
 ```env
-AGENT_URL=https://edge-01.edge.internal:8082
+AGENT_URL=https://edge-01.edge.internal:8081
 # 域名形式的 AGENT_URL 无法被控制面推导成绑定地址，必须显式绑定节点内网 IP
-EDGE_ADMIN_LISTEN=10.0.0.21:8082
+EDGE_ADMIN_LISTEN=10.0.0.21:8081
 EDGE_ADMIN_TLS_CERT=/etc/lagran/admin/wildcard-edge.crt
 EDGE_ADMIN_TLS_KEY=/etc/lagran/admin/wildcard-edge.key
 EDGE_ADMIN_REQUIRE_TLS=true
@@ -1731,12 +1679,12 @@ EDGE_ADMIN_REQUIRE_TLS=true
 ```bash
 # 控制面机器（有内部 DNS）
 curl --cacert /etc/lagran/edge-admin-ca.pem \
-  https://edge-01.edge.internal:8082/__lagran/health
+  https://edge-01.edge.internal:8081/__lagran/health
 
 # 没有 DNS 时临时指定解析
 curl --cacert /etc/lagran/edge-admin-ca.pem \
-  --resolve edge-01.edge.internal:8082:10.0.0.21 \
-  https://edge-01.edge.internal:8082/__lagran/health
+  --resolve edge-01.edge.internal:8081:10.0.0.21 \
+  https://edge-01.edge.internal:8081/__lagran/health
 ```
 
 通配证书的约束：
@@ -1761,7 +1709,7 @@ curl --cacert /etc/lagran/edge-admin-ca.pem \
   - `trusting private CA for edge agent callbacks ... certs=N`：已加载 N 张证书；
   - `contains no usable PEM certificate`：文件可读但没有可用证书，私有 CA **未** 生效；
   - `cannot read AGENT_TLS_CA_FILE`：路径不存在/无权限，回退为只用 WebPKI 根。
-  也可以用 `lagran-control check-config` 单独检查，它会打印
+  也可以用 `lagran-control check-config` 单独检查（会自动读取 `/etc/lagran/control.env`），它会打印
   `agent_tls_ca_file: <path>: N certificate(s) trusted`。
 - 轮换：只换叶子证书时重启 Edge 即可，控制面 CA 不变；轮换 CA 时需同时更新各节点证书
   与控制面 `AGENT_TLS_CA_FILE`。
@@ -1911,17 +1859,21 @@ isp      = 电信
 
 ### 6.2 `dns.env` 参数详解
 
+> 用 deb/rpm 包安装时，下表里的键可以直接作为环境变量传给 `apt` / `dnf`，其余键取
+> 包模板默认值；安装命令见 README「权威 DNS（Debian / RPM 包）」。包会创建
+> `lagran-dns` 用户、写入权限 0640 的 `/etc/lagran/dns.env` 并启用 systemd 服务。
+
 两台 DNS 使用**完全相同**的 Zone/NS 配置：
 
 ```bash
 DNS_LISTEN=0.0.0.0:53
-DNS_ZONE=edge.lagran.net
+DNS_ZONE=edge.lagranedge.com
 
-DNS_NS_NAME=ns1.edge.lagran.net,ns2.edge.lagran.net
+DNS_NS_NAME=ns1.edge.lagranedge.com,ns2.edge.lagranedge.com
 DNS_NS_IP=203.0.113.53,203.0.113.54
 
-DNS_SOA_MNAME=ns1.edge.lagran.net
-DNS_SOA_RNAME=hostmaster.edge.lagran.net
+DNS_SOA_MNAME=ns1.edge.lagranedge.com
+DNS_SOA_RNAME=hostmaster.edge.lagranedge.com
 
 DNS_TTL=30
 DNS_CACHE_SECS=30
@@ -1930,7 +1882,7 @@ DNS_FALLBACK_IP=203.0.113.21
 
 DNS_WORKERS=8
 DNS_TCP=1
-DNS_CONTROL_TIMEOUT_MS=800
+DNS_CONTROL_TIMEOUT_MS=2000
 
 CONTROL_URL=http://10.0.0.10:8080
 AGENT_TOKEN=与控制面相同的全局令牌
@@ -1940,7 +1892,7 @@ RUST_LOG=lagran_dns=info
 | 参数 | 必填 | 默认 | 详细说明 |
 |---|---|---|---|
 | `DNS_LISTEN` | 是 | `0.0.0.0:53` | UDP 与 TCP 监听地址。53 需要 root 或 `CAP_NET_BIND_SERVICE`。测试可用 `127.0.0.1:15353`。 |
-| `DNS_ZONE` | 是 | `edge.lagran.net` | 权威 Zone，客户 CNAME 到这里。小写、不带末尾点。 |
+| `DNS_ZONE` | 是 | `edge.lagranedge.com` | 权威 Zone，客户 CNAME 到这里。小写、不带末尾点。 |
 | `DNS_NS_NAME` | 是 | `ns1.$zone` | NS 名称列表，逗号分隔。必须与父 Zone 的 NS 记录一致。 |
 | `DNS_NS_IP` | 是 | `127.0.0.1` | 与 `DNS_NS_NAME` **按顺序一一对应**的 glue IP，逗号分隔。两台 DNS 必须配同一个列表，不能各自填自己。 |
 | `DNS_SOA_MNAME` | 否 | 第一个 NS | SOA 主 NS 名。 |
@@ -1953,7 +1905,7 @@ RUST_LOG=lagran_dns=info
 | `DNS_TCP` | 否 | `1` | 是否启用 TCP 53（截断回退）。建议开启。 |
 | `DNS_MAX_TCP_CONNECTIONS` | 否 | `512` | TCP 最大并发连接数（每连接一个异步任务，不是 OS 线程），范围 16–65536。超出后新连接直接关闭。 |
 | `DNS_TCP_IDLE_SECS` | 否 | `5` | TCP 连接空闲超时（秒），范围 1–300。RFC 7766 要求应答后保持连接以便复用，空闲超过该值才关闭。 |
-| `DNS_CONTROL_TIMEOUT_MS` | 否 | `800` | 调控制面 `/api/v1/schedule` 的超时（毫秒）。 |
+| `DNS_CONTROL_TIMEOUT_MS` | 否 | `2000` | 调控制面 `/api/v1/schedule` 的超时（毫秒）；跨机房/公网链路建议 2000–3000。 |
 | `CONTROL_URL` | 是 | `http://127.0.0.1:8080` | 控制面地址，DNS 用它查调度。 |
 | `AGENT_TOKEN` | 生产必填 | 空 | DNS 出站令牌。DNS 不是节点，建议使用控制面全局 `AGENT_TOKEN`；用节点令牌也能通过，但删除该节点后会失效。 |
 | `RUST_LOG` | 否 | `lagran_dns=info` | 日志级别。程序会确保 `lagran_dns` 至少 info，避免共享 `.env` 的 RUST_LOG 把 DNS 日志过滤掉。 |
@@ -2010,10 +1962,10 @@ sudo systemctl status lagran-dns --no-pager
 两台 DNS 都使用上面的 `DNS_NS_NAME` / `DNS_NS_IP` 列表。父 Zone 配置：
 
 ```dns
-edge.lagran.net.      NS  ns1.edge.lagran.net.
-edge.lagran.net.      NS  ns2.edge.lagran.net.
-ns1.edge.lagran.net.  A   203.0.113.53
-ns2.edge.lagran.net.  A   203.0.113.54
+edge.lagranedge.com.      NS  ns1.edge.lagranedge.com.
+edge.lagranedge.com.      NS  ns2.edge.lagranedge.com.
+ns1.edge.lagranedge.com.  A   203.0.113.53
+ns2.edge.lagranedge.com.  A   203.0.113.54
 ```
 
 注意：
@@ -2026,10 +1978,10 @@ ns2.edge.lagran.net.  A   203.0.113.54
 ### 6.5 DNS 测试
 
 ```bash
-dig @203.0.113.53 edge.lagran.net SOA
-dig @203.0.113.53 edge.lagran.net NS
-dig @203.0.113.53 cdn.edge.lagran.net A +subnet=203.0.113.0/24
-dig @203.0.113.53 cdn.edge.lagran.net A +tcp
+dig @203.0.113.53 edge.lagranedge.com SOA
+dig @203.0.113.53 edge.lagranedge.com NS
+dig @203.0.113.53 cdn.edge.lagranedge.com A +subnet=203.0.113.0/24
+dig @203.0.113.53 cdn.edge.lagranedge.com A +tcp
 ```
 
 两台分别执行，期望一致：
@@ -2129,10 +2081,10 @@ curl -I https://cdn.example.com/
 ### DNS
 
 ```bash
-dig @DNS1_IP cdn.edge.lagran.net A
-dig @DNS1_IP cdn.edge.lagran.net A +subnet=203.0.113.0/24
-dig @DNS1_IP cdn.edge.lagran.net A +tcp
-dig @DNS2_IP cdn.edge.lagran.net A
+dig @DNS1_IP cdn.edge.lagranedge.com A
+dig @DNS1_IP cdn.edge.lagranedge.com A +subnet=203.0.113.0/24
+dig @DNS1_IP cdn.edge.lagranedge.com A +tcp
+dig @DNS2_IP cdn.edge.lagranedge.com A
 ```
 
 ### 调度
@@ -2150,6 +2102,10 @@ dig @DNS2_IP cdn.edge.lagran.net A
 ```bash
 cd /opt/src/lagran
 git pull
+
+# control 内嵌前端：先重建前端，再编译 control（缺 .output/public 时构建会失败）
+cd apps/frontend && npm ci && npm run generate && cd ../..
+
 cargo build --release -p control -p edge -p lagran-dns
 
 sudo systemctl stop lagran-edge
@@ -2165,17 +2121,8 @@ sudo install -m 755 target/release/lagran-dns /opt/lagran/bin/
 sudo systemctl start lagran-dns
 ```
 
-前端：
-
-```bash
-cd apps/frontend
-npm ci
-npm run generate
-sudo rsync -a --delete .output/public/ /opt/lagran/web/
-sudo chown -R root:root /opt/lagran/web
-sudo chmod -R a+rX /opt/lagran/web
-sudo systemctl reload caddy 2>/dev/null || sudo systemctl reload nginx
-```
+控制台前端已嵌入 `lagran-control`：替换二进制即完成前端更新，不需要再 rsync 到
+`/opt/lagran/web`，也不需要 reload Caddy/Nginx。
 
 #### 升级按钮报 `cannot write update request`
 
@@ -2230,7 +2177,7 @@ pg_dump "$DATABASE_URL" > /var/backups/lagran-$(date +%F).sql
 - `/var/lib/lagran/ip2region_v4.xdb`（可选 `ip2region_v6.xdb`）
 - `/var/lib/caddy`（Caddy 自动证书）
 - `/etc/letsencrypt`（Nginx/Certbot 证书与续期配置）
-- `/opt/lagran/web`
+- `/opt/lagran/web`（可选，仅外置托管前端时）
 
 ### 日志
 
@@ -2315,19 +2262,19 @@ sudo tail -n 100 /var/log/letsencrypt/letsencrypt.log
 ```
 
 检查域名解析、80/443、Cloudflare 代理状态；Nginx 还需确认
-`/.well-known/acme-challenge/` 没有被 SPA 的 `try_files` 吞掉。
+`/.well-known/acme-challenge/` 没有被 `location /` 的 301 或反向代理吞掉。
 
 ### 反向代理页面 404
 
 ```bash
-ls -l /opt/lagran/web/index.html
-sudo -u caddy ls /opt/lagran/web      # Caddy
-sudo -u www-data ls /opt/lagran/web   # Nginx
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/
 ```
 
-Caddyfile 必须有 `try_files {path} /index.html` + `file_server`；
-Nginx 必须有 `try_files $uri $uri/ /index.html`，并且 API 使用
-`location ^~ /api/`（`^~` 可避免被静态资源正则截走）。
+- `200`：控制面正常，问题在反向代理——确认 `reverse_proxy` / `proxy_pass` 指向
+  `127.0.0.1:8080`，并且**没有**给控制台配置 `root` / `try_files` / `file_server`
+  （前端已内嵌，多一层静态配置反而会 404 或拿到旧文件）。
+- `404`：控制面没起来，或还是旧版二进制（旧版不内嵌前端）；看
+  `journalctl -u lagran-control -n 50 --no-pager`。
 
 ### API 502
 

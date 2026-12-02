@@ -54,8 +54,7 @@ title: "使用与调试手册"
 ```text
 浏览器 / 访客
     │
-    ├── console.example.com ── Caddy/Nginx ── /opt/lagran/web（Nuxt 静态站）
-    │                                      └── /api/* → lagran-control:8080
+    ├── console.example.com ── Caddy/Nginx ── lagran-control:8080（内嵌 Nuxt 控制台 + /api/*）
     │
     └── cdn.example.com ── lagran-edge:80/443 ── 源站
                               │
@@ -70,7 +69,7 @@ lagran-dns:53（权威 DNS）── /api/v1/schedule → lagran-control
 | Control Plane | `lagran-control` | 登录、用户/项目、域名、缓存规则、证书、节点、刷新、预热、统计、告警、审计、配置发布 |
 | Edge Plane | `lagran-edge` | Pingora HTTP/HTTPS/HTTP2、TLS、反向代理、缓存、WAF、CC、限流、访问日志 |
 | DNS | `lagran-dns` | 权威 DNS、ECS/GeoDNS、调度缓存、降级 |
-| Console | Nuxt 静态文件 | 管理控制台 |
+| Console | 内嵌在 `lagran-control` 里的 Nuxt 静态文件 | 管理控制台 |
 | Shared cache | `crates/lagran-cache` | 内存/磁盘缓存抽象 |
 
 ### 1.2 默认端口
@@ -78,9 +77,9 @@ lagran-dns:53（权威 DNS）── /api/v1/schedule → lagran-control
 | 端口 | 进程 | 说明 |
 |---|---|---|
 | `8080/tcp` | control | 控制面 API；生产只应通过反向代理暴露 |
-| `8081/tcp` | edge | 公共 HTTP 数据面 |
+| `8081/tcp` | edge | 管理/Agent 接口（数据面按 `EDGE_LISTEN`，生产为 80） |
 | `443/tcp` | edge | 公共 HTTPS 数据面（配置后） |
-| `8082/tcp` | edge | 管理/Agent 接口，建议 `127.0.0.1` 或内网 |
+| `80/tcp` | edge | 公共 HTTP 数据面（`EDGE_LISTEN`） |
 | `5432/tcp` | PostgreSQL | 仅内网 |
 | `6379/tcp` | Redis（可选） | 仅内网 |
 | `53/udp,tcp` | dns | 权威 DNS |
@@ -91,13 +90,14 @@ lagran-dns:53（权威 DNS）── /api/v1/schedule → lagran-control
 
 | 路径 | 内容 |
 |---|---|
-| `/opt/lagran/bin` | `lagran-control`、`lagran-edge`、`lagran-dns`、更新助手 |
-| `/opt/lagran/web` | 前端静态文件 |
+| `/usr/bin` | `lagran-control`、`lagran-edge`、`lagran-dns`、更新助手（脚本与 deb/rpm 默认） |
+| `/opt/lagran/web` | 前端静态文件（可选；控制台已内嵌进 control） |
 | `/etc/lagran` | `control.env`、`edge.env`、`dns.env` |
 | `/var/lib/lagran` | 工作目录、证书、普通缓存、大对象缓存 |
 | `/var/lib/lagran/certs` | 边缘证书 |
 | `/var/lib/lagran/cache` | 普通磁盘缓存（`CACHE_BACKEND=disk/hybrid`） |
-| `/var/lib/lagran/large-cache` | 大对象缓存 |
+| `/var/lib/lagran/edge/large-cache` | 大对象缓存 |
+| `/var/log/lagran` | 服务日志目录（root:lagran 2770；Edge 访问日志、无 systemd 时的 control 兜底日志） |
 | `/var/lib/lagran/maxmind` | 建议的 WAF Geo/ASN 数据库目录（用 `GEOIP_*_DB` 指向） |
 
 systemd 服务：
@@ -243,11 +243,11 @@ LOG_RETENTION_DAYS=90
 curl -fsS http://127.0.0.1:8080/health
 curl -fsS http://127.0.0.1:8080/ready
 
-# Edge 管理口
-curl -fsS http://127.0.0.1:8082/__lagran/health
+# Edge 管理口（EDGE_ADMIN_LISTEN）
+curl -fsS http://127.0.0.1:8081/__lagran/health
 
-# Edge 数据面（替换 Host）
-curl -fsS -H 'Host: cdn.example.com' http://127.0.0.1:8081/
+# Edge 数据面（EDGE_LISTEN，生产为 80；替换 Host）
+curl -fsS -H 'Host: cdn.example.com' http://127.0.0.1:80/
 
 # systemd
 systemctl status lagran-control --no-pager
@@ -468,7 +468,7 @@ no_store  当前实现按请求阶段非 cache 处理：回源且不写入缓存
 
 ```env
 LARGE_CACHE_ENABLED=true
-LARGE_CACHE_DIR=/var/lib/lagran/large-cache
+LARGE_CACHE_DIR=/var/lib/lagran/edge/large-cache
 LARGE_CACHE_MAX_BYTES=21474836480
 LARGE_CACHE_MIN_FREE_BYTES=1073741824
 LARGE_CACHE_FILL_QUEUE_TOTAL_BYTES=268435456
@@ -1111,9 +1111,9 @@ DSL 仍然只检查 path/query/UA/Referer/Method/Header/IP，不读取请求体�
 NODE_ID=edge-01
 AGENT_TOKEN=<节点令牌>
 CONTROL_URL=https://control.example.com
-AGENT_URL=http://<内网IP>:8082
+AGENT_URL=http://<内网IP>:8081
 # 管理端口不要对公网开放：防火墙只放行控制面来源
-EDGE_ADMIN_LISTEN=0.0.0.0:8082
+EDGE_ADMIN_LISTEN=0.0.0.0:8081
 # Prometheus 抓取 /__lagran/metrics 的专用令牌（留空回退 AGENT_TOKEN）
 # METRICS_TOKEN=
 PUBLIC_IP=<公网IP>
@@ -1251,9 +1251,9 @@ Control 的 CONTROL_PUBLIC_URL
 
 | 变量 | 说明 |
 |---|---|
-| `EDGE_LISTEN` | 公共 HTTP，默认 `0.0.0.0:8081` |
+| `EDGE_LISTEN` | 公共 HTTP，代码默认 `0.0.0.0:8081`，部署示例用 `0.0.0.0:80` |
 | `EDGE_HTTPS_LISTEN` | 公共 HTTPS，留空关闭 |
-| `EDGE_ADMIN_LISTEN` | 管理/Agent，默认 `127.0.0.1:8082`；管理端点（含 `/__lagran/metrics`）要求节点 token，metrics 也可用 `METRICS_TOKEN` |
+| `EDGE_ADMIN_LISTEN` | 管理/Agent，默认 `127.0.0.1:8081`（必须与 `EDGE_LISTEN` 不同）；管理端点（含 `/__lagran/metrics`）要求节点 token，metrics 也可用 `METRICS_TOKEN` |
 | `NODE_ID` | 必须与控制台节点一致 |
 | `AGENT_TOKEN` | 节点独立 token，不是全局 token |
 | `METRICS_TOKEN` | Prometheus 抓取 edge metrics 的专用令牌；留空回退 `AGENT_TOKEN` |
@@ -1719,6 +1719,8 @@ NUXT_PUBLIC_API_BASE=
 
 三个服务都支持 `version`、`check-config`、`help`，默认无参数启动服务。
 
+`serve` / `check-config` 启动前会先尝试读取 `/etc/lagran/<service>.env`（`control.env`、`edge.env`、`dns.env`；可用 `LAGRAN_CONF_DIR` 指定其他目录）。已存在的环境变量优先，所以 systemd 的 `EnvironmentFile` 行为不变；手动运行 `check-config` 不必先 `source`。以非 root 运行、读不到该文件时会打印一条 warning 并沿用当前环境。
+
 ## Control
 
 ```bash
@@ -1966,7 +1968,7 @@ Pragma: no-cache
 
 ```env
 LARGE_CACHE_ENABLED=true
-LARGE_CACHE_DIR=/var/lib/lagran/large-cache
+LARGE_CACHE_DIR=/var/lib/lagran/edge/large-cache
 LARGE_CACHE_MIN_OBJECT_BYTES=8388608
 LARGE_CACHE_MAX_OBJECT_BYTES=1073741824
 LARGE_CACHE_MAX_BYTES=21474836480
@@ -2720,10 +2722,10 @@ ReadTimedout
 | 约 120 秒失败 | 视频流读空闲超时 |
 | 无 `x-lagran-*` 头、Caddy 报 upstream timeout | Caddy → Edge 层超时 |
 
-Caddy 在 Edge 前面时，建议：
+Caddy 在 Edge 前面时，建议（上游是 Edge 的 `EDGE_LISTEN` 数据面端口）：
 
 ```caddyfile
-reverse_proxy 127.0.0.1:8081 {
+reverse_proxy 127.0.0.1:80 {
     flush_interval -1
 }
 ```
@@ -3110,14 +3112,14 @@ Prometheus 指标包含：
 
 ```bash
 # 管理口
-curl -fsS http://127.0.0.1:8082/__lagran/health
+curl -fsS http://127.0.0.1:8081/__lagran/health
 # /__lagran/metrics 暴露逐域名流量，必须带节点 token 或 METRICS_TOKEN；
 # 两者都未配置时返回 401（本地调试可用 ALLOW_INSECURE_AGENT=true）。
 curl -fsS -H "X-Lagran-Agent-Token: $AGENT_TOKEN" \
-  http://127.0.0.1:8082/__lagran/metrics
+  http://127.0.0.1:8081/__lagran/metrics
 
-# 数据面健康
-curl -fsS -H 'Host: cdn.example.com' http://127.0.0.1:8081/__lagran/health
+# 数据面健康（EDGE_LISTEN，生产为 80）
+curl -fsS -H 'Host: cdn.example.com' http://127.0.0.1:80/__lagran/health
 ```
 
 `__lagran/metrics` 额外包含回源超时与流式转发指标：
@@ -3147,10 +3149,13 @@ journalctl -u lagran-dns -f
 Edge 访问日志：
 
 ```env
-ACCESS_LOG_PATH=/var/lib/lagran/access.log
+ACCESS_LOG_PATH=/var/log/lagran/edge-access.log
 ACCESS_LOG_JSON=false
 ACCESS_LOG_REPORT=true
 ```
+
+访问日志文件由 `/etc/logrotate.d/lagran-edge` 按周轮转、保留 4 份（`copytruncate`，
+因为 Edge 进程一直持有该文件）。改成别的 `ACCESS_LOG_PATH` 时要同步改这份配置。
 
 如果 `ACCESS_LOG_PATH` 留空，只写 tracing。
 
@@ -3250,7 +3255,7 @@ status=304 + cache_status=REVALIDATED
 ```bash
 systemctl status lagran-control --no-pager
 systemctl status lagran-edge --no-pager
-ss -lntup | grep -E '8080|8081|8082|5432|6379|:53'
+ss -lntup | grep -E '8080|8081|5432|6379|:53'
 ```
 
 ### 8.2 备份
@@ -3291,12 +3296,13 @@ sudo systemctl start lagran-edge
 sudo systemctl start lagran-dns
 ```
 
-前端：
+控制台前端（内嵌在 control 二进制里，更新它等于重建 control）：
 
 ```bash
 cd apps/frontend && npm run generate
-sudo rsync -a --delete .output/public/ /opt/lagran/web/
-sudo systemctl reload caddy
+cd ../control && cargo build --release -p control
+sudo install -m 0755 target/release/lagran-control /usr/bin/lagran-control
+sudo systemctl restart lagran-control
 ```
 
 升级前备份数据库和 `/etc/lagran`。
@@ -3310,8 +3316,8 @@ sudo systemctl reload caddy
 大对象目录手动确认：
 
 ```bash
-du -sh /var/lib/lagran/large-cache
-find /var/lib/lagran/large-cache -name '*.meta.json' | wc -l
+du -sh /var/lib/lagran/edge/large-cache
+find /var/lib/lagran/edge/large-cache -name '*.meta.json' | wc -l
 ```
 
 不要在运行中直接 `rm` 大量缓存，优先用 purge，避免元数据不一致。
@@ -3512,7 +3518,7 @@ callback timeout after 5s: http://<edge>:8081/__lagran/cache-diagnose
 
 检查：
 
-1. `AGENT_URL` 是否指向管理端口（通常 8082）。
+1. `AGENT_URL` 是否指向管理端口（通常 8081）。
 2. 管理口防火墙是否放通控制面。
 3. `EDGE_ADMIN_LISTEN` 是否监听在控制面可达地址。
 4. 大文件是否被识别为下载流并使用 `Range`。
@@ -3527,8 +3533,8 @@ callback timeout after 5s: http://<edge>:8081/__lagran/cache-diagnose
 修正：
 
 ```env
-EDGE_ADMIN_LISTEN=0.0.0.0:8082
-AGENT_URL=http://<内网IP>:8082
+EDGE_ADMIN_LISTEN=0.0.0.0:8081
+AGENT_URL=http://<内网IP>:8081
 ```
 
 然后重启 Edge，并更新控制台节点 `agent_url`。
@@ -3551,7 +3557,7 @@ AGENT_URL=http://<内网IP>:8082
 
 ```bash
 curl -i -H "X-Lagran-Agent-Token: $AGENT_TOKEN" \
-  http://127.0.0.1:8082/__lagran/metrics
+  http://127.0.0.1:8081/__lagran/metrics
 ```
 
 ### 9.11 HTTPS/TLS 诊断失败
@@ -3657,7 +3663,7 @@ openssl s_client -connect cdn.example.com:443 -servername cdn.example.com \
 GET /api/v1/nodes/public-summary
 ```
 
-该响应不包含 `agent_url`、`auth_token`、`edge_profile`、`ip`、`public_ip`，避免普通用户看到基础设施凭证。
+该响应不包含 `agent_url`、`auth_token`、`ip`、`public_ip`，避免普通用户看到基础设施凭证。
 
 ### 9.14 数据库/迁移
 
@@ -3677,8 +3683,8 @@ journalctl -u lagran-control -n 100 --no-pager
 
 ```bash
 dig @127.0.0.1 -p 53 cdn.example.com A
-dig @127.0.0.1 -p 53 edge.lagran.net NS
-dig @127.0.0.1 -p 53 edge.lagran.net SOA
+dig @127.0.0.1 -p 53 edge.lagranedge.com NS
+dig @127.0.0.1 -p 53 edge.lagranedge.com SOA
 ```
 
 检查：
@@ -3703,7 +3709,7 @@ iptables -S
 生产建议：
 
 - 公网：80/443（Edge）、53（DNS）、443（控制台反代）
-- 内网：8080、8082、5432、6379
+- 内网：8080、8081、5432、6379
 - 不开放 Edge 管理口
 
 ---
@@ -3858,7 +3864,7 @@ curl -sS -X POST https://console.example.com/api/v1/prefetch \
 ### 13.5 查看大缓存 meta
 
 ```bash
-find /var/lib/lagran/large-cache -name '*.meta.json' \
+find /var/lib/lagran/edge/large-cache -name '*.meta.json' \
   -exec jq -c '{key,content_length,complete,segments}' {} \; \
   | grep 'file.mp4'
 ```
@@ -3922,12 +3928,14 @@ journalctl -u lagran-dns -n 200 --no-pager
 
 ### 13.11 前端发布
 
+控制台前端内嵌在 `lagran-control` 里：只替换前端文件不会生效，必须重建 control。
+
 ```bash
 cd apps/frontend
 npm run generate
-sudo rsync -a --delete .output/public/ /opt/lagran/web/
-sudo chown -R caddy:caddy /opt/lagran/web
-sudo systemctl reload caddy
+cd ../control && cargo build --release -p control
+sudo install -m 0755 target/release/lagran-control /usr/bin/lagran-control
+sudo systemctl restart lagran-control
 ```
 
 ---

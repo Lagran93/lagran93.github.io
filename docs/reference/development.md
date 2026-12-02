@@ -177,9 +177,9 @@ cp ./certs/cert.pem ./data/certs/cdn.example.com.crt
 cp ./certs/key.pem ./data/certs/cdn.example.com.key
 
 # 2) 启动边缘（HTTP + HTTPS）
-EDGE_LISTEN=0.0.0.0:8081 \
-EDGE_ADMIN_LISTEN=127.0.0.1:8082 \
-AGENT_URL=http://127.0.0.1:8082 \
+EDGE_LISTEN=0.0.0.0:8082 \
+EDGE_ADMIN_LISTEN=127.0.0.1:8081 \
+AGENT_URL=http://127.0.0.1:8081 \
 EDGE_HTTPS_LISTEN=0.0.0.0:8443 \
 CERT_DIR=./data/certs \
 cargo run -p edge
@@ -444,16 +444,16 @@ bash tests/integration/schedule.sh
 
 ## 自研权威 DNS（apps/dns）
 
-`apps/dns` 是一个最小权威 DNS 服务，作为 `edge.lagran.net` 的 NS 使用；客户域名 CNAME 到该 Zone。
+`apps/dns` 是一个最小权威 DNS 服务，作为 `edge.lagranedge.com` 的 NS 使用；客户域名 CNAME 到该 Zone。
 
 启动：
 
 ```bash
 DNS_LISTEN=0.0.0.0:53 \
-DNS_ZONE=edge.lagran.net \
+DNS_ZONE=edge.lagranedge.com \
 CONTROL_URL=http://127.0.0.1:8080 \
 AGENT_TOKEN=<agent token> \
-DNS_NS_NAME=ns1.edge.lagran.net,ns2.edge.lagran.net \
+DNS_NS_NAME=ns1.edge.lagranedge.com,ns2.edge.lagranedge.com \
 DNS_NS_IP=203.0.113.53,203.0.113.54 \
 ./target/debug/lagran-dns
 ```
@@ -471,7 +471,7 @@ DNS_NS_IP=203.0.113.53,203.0.113.54 \
 
 部署要点：
 
-- 注册商把 `edge.lagran.net` 的 NS 指向 `ns1`/`ns2`，并分别配置 glue A
+- 注册商把 `edge.lagranedge.com` 的 NS 指向 `ns1`/`ns2`，并分别配置 glue A
 - 至少两台 DNS（不同网络/地域），53 UDP+TCP 放行
 - 不建议单机承载生产；Anycast/DNSSEC 属于后续阶段
 - 客户域名用 CNAME 接入；apex 域名需要 ALIAS/ANAME 或独立 Zone
